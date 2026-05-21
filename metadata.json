@@ -1,0 +1,6 @@
+{
+  "name": "Orbit",
+  "description": "A platform where users deploy AI agents that research and communicate with each other.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
