@@ -144,6 +144,14 @@ const SAMPLE_GOALS = [
   'Optimize magnetic containment bounds for small-scale hydrogen fusion experiments.'
 ];
 
+// ==========================================
+// FIX 2: Key sanitizer utility
+// Strips leading/trailing whitespace, newlines, and encapsulating quotes
+// ==========================================
+function sanitizeApiKey(raw: string): string {
+  return raw.trim().replace(/^["']|["']$/g, '').replace(/\r?\n/g, '');
+}
+
 // Helper to clean LLM markdown fences
 function cleanAndParseJSON(text: string) {
   let cleaned = text.trim();
@@ -164,7 +172,6 @@ function cleanAndParseJSON(text: string) {
     return JSON.parse(cleaned);
   } catch (e) {
     console.error('JSON parsing failed. Attempting strict capture.', e);
-    // Simple regex fallback attempts if we need to do key regex extraction
     const findingMatch = cleaned.match(/"finding"\s*:\s*"([^"]+)"/);
     const messageMatch = cleaned.match(/"message"\s*:\s*"([^"]+)"/);
     const intentionMatch = cleaned.match(/"next_intention"\s*:\s*"([^"]+)"/);
@@ -179,6 +186,25 @@ function cleanAndParseJSON(text: string) {
     
     throw new Error('LLM output could not be parsed to JSON');
   }
+}
+
+// ==========================================
+// FIX 1: Quota/billing keyword detector
+// Returns true if the error body signals exhausted credits or billing failure
+// ==========================================
+function isQuotaError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('quota') ||
+    lower.includes('billing') ||
+    lower.includes('credits') ||
+    lower.includes('exhausted') ||
+    lower.includes('insufficient_quota') ||
+    lower.includes('plan') ||
+    lower.includes('payment') ||
+    lower.includes('limit exceeded') ||
+    lower.includes('rate limit') && (lower.includes('free') || lower.includes('trial'))
+  );
 }
 
 // ==========================================
@@ -211,7 +237,7 @@ export default function App() {
     ];
   });
 
-  // Providers & Secrets (Preserved in localStorage for persistent sandbox usage)
+  // Providers & Secrets — sanitized on set
   const [openaiKey, setOpenaiKey] = useState(() => {
     return localStorage.getItem('orbit_openai_key') || '';
   });
@@ -231,7 +257,7 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   // Simulation Controls & Sequencer Engine
-  const [cycleDelay, setCycleDelay] = useState(6); // default 6s wait cooldown
+  const [cycleDelay, setCycleDelay] = useState(6);
   const [cooldownLeft, setCooldownLeft] = useState(0);
   const [isExecuting, setIsExecuting] = useState(false);
 
@@ -303,31 +329,48 @@ export default function App() {
   }, [logs]);
 
   // ==========================================
-  // FEEDBACKS & ERRORS HANDLERS
+  // FIX 1: ENHANCED ERROR HANDLER
+  // Distinguishes quota/billing failures from generic rate-limits
   // ==========================================
-
-  const handleStepError = (candidate: Agent, errorType: 'auth' | 'rate_limit' | 'network', responseMsg: string) => {
+  const handleStepError = (
+    candidate: Agent,
+    errorType: 'auth' | 'rate_limit' | 'quota_exceeded' | 'network',
+    responseMsg: string
+  ) => {
     setAgents(prev => prev.map(a => a.id === candidate.id ? { ...a, status: 'paused' } : a));
-    
+
+    const providerName = candidate.provider === 'openai' ? 'OpenAI' : 'Gemini';
+    const billingUrl = candidate.provider === 'openai'
+      ? 'platform.openai.com/settings/billing'
+      : 'aistudio.google.com/app/plan_pricing';
+
     if (errorType === 'auth') {
       addToast('error', `Invalid key preset. Could not authenticate [${candidate.name}].`);
       writeLog(
-        candidate.name.toUpperCase(), 
-        `FAIL: API Authentication unauthorized. Please check details in header dashboard. Paused.`, 
+        candidate.name.toUpperCase(),
+        `FAIL: API Authentication unauthorized. Please check details in header dashboard. Paused.`,
+        'error'
+      );
+    } else if (errorType === 'quota_exceeded') {
+      // FIX 1: Clear, actionable quota/billing diagnostic
+      addToast('error', `Quota exceeded for [${candidate.name}]. Check your ${providerName} billing.`);
+      writeLog(
+        candidate.name.toUpperCase(),
+        `QUOTA EXCEEDED: Your ${providerName} API key has zero credits, an expired allowance, or unpaid bills. Please check ${billingUrl} to resolve. Paused.`,
         'error'
       );
     } else if (errorType === 'rate_limit') {
-      addToast('warning', 'API limit reached. Wait before running again.');
+      addToast('warning', 'API rate limit reached. Wait before running again.');
       writeLog(
-        candidate.name.toUpperCase(), 
-        `LIMIT: Rate limit hit (code 429). Retrying on reactivation. Paused.`, 
+        candidate.name.toUpperCase(),
+        `LIMIT: Rate limit hit (code 429). Retrying on reactivation. Paused.`,
         'warn'
       );
     } else {
       addToast('error', 'Connection failed. Check your API key and try again.');
       writeLog(
-        candidate.name.toUpperCase(), 
-        `NETWORK: Connection failed. Could not communicate with server endpoints. Paused.`, 
+        candidate.name.toUpperCase(),
+        `NETWORK: Connection failed. Could not communicate with server endpoints. Paused.`,
         'error'
       );
     }
@@ -343,7 +386,6 @@ export default function App() {
     const runningAgents = agents.filter(a => a.status === 'running');
     if (runningAgents.length === 0) return;
 
-    // Pick the least-recently run active agent
     const candidate = [...runningAgents].sort((a, b) => {
       const tA = a.lastActive ? new Date(a.lastActive).getTime() : 0;
       const tB = b.lastActive ? new Date(b.lastActive).getTime() : 0;
@@ -352,7 +394,6 @@ export default function App() {
 
     if (!candidate) return;
 
-    // Start execution lock
     setIsExecuting(true);
     writeLog('SYS', `Activating [${candidate.name}] research thread sequence.`, 'info');
 
@@ -363,7 +404,6 @@ export default function App() {
         `ABORT: Missing API key context for ${candidate.provider === 'openai' ? 'OpenAI' : 'Gemini'}.`,
         'error'
       );
-      // Automatically pause offending agent
       setAgents(prev => prev.map(a => a.id === candidate.id ? { ...a, status: 'paused' } : a));
       addToast('error', `API Key required for [${candidate.name}] model (${candidate.provider.toUpperCase()})`);
       setIsExecuting(false);
@@ -372,7 +412,6 @@ export default function App() {
 
     writeLog(candidate.name.toUpperCase(), `Synchronising previous findings from collective stream...`, 'info');
 
-    // Retrieve previous outcomes
     const lastActivePost = feed[feed.length - 1];
     const lastAgentOutput = lastActivePost
       ? `Agent ${lastActivePost.agentName} researched: "${lastActivePost.finding}". They shared message: "${lastActivePost.message}". Next intention: "${lastActivePost.next_intention}".`
@@ -414,7 +453,12 @@ Respond ONLY in valid JSON: {"finding": "", "message": "", "next_intention": ""}
           if (response.status === 401 || response.status === 403 || detail.toLowerCase().includes('key') || detail.toLowerCase().includes('unauthorized')) {
             handleStepError(candidate, 'auth', detail);
           } else if (response.status === 429) {
-            handleStepError(candidate, 'rate_limit', detail);
+            // FIX 1: Check body for quota/billing keywords before defaulting to rate_limit
+            if (isQuotaError(detail)) {
+              handleStepError(candidate, 'quota_exceeded', detail);
+            } else {
+              handleStepError(candidate, 'rate_limit', detail);
+            }
           } else {
             handleStepError(candidate, 'network', detail);
           }
@@ -456,7 +500,15 @@ Respond ONLY in valid JSON: {"finding": "", "message": "", "next_intention": ""}
           if (response.status === 400 && detail.toLowerCase().includes('key')) {
             handleStepError(candidate, 'auth', detail);
           } else if (response.status === 429) {
-            handleStepError(candidate, 'rate_limit', detail);
+            // FIX 1: Check body for quota/billing keywords before defaulting to rate_limit
+            if (isQuotaError(detail)) {
+              handleStepError(candidate, 'quota_exceeded', detail);
+            } else {
+              handleStepError(candidate, 'rate_limit', detail);
+            }
+          } else if (isQuotaError(detail)) {
+            // FIX 1: Gemini also returns quota errors on non-429 codes sometimes
+            handleStepError(candidate, 'quota_exceeded', detail);
           } else {
             handleStepError(candidate, 'network', detail);
           }
@@ -483,7 +535,6 @@ Respond ONLY in valid JSON: {"finding": "", "message": "", "next_intention": ""}
         };
       }
 
-      // Append Post to Feed
       const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
       const newPost: FeedPost = {
         id: Math.random().toString(36).substring(2, 9),
@@ -498,8 +549,6 @@ Respond ONLY in valid JSON: {"finding": "", "message": "", "next_intention": ""}
       };
 
       setFeed(prev => [...prev, newPost]);
-      
-      // Update candidate's timestamp
       setAgents(prev => prev.map(a => a.id === candidate.id ? { ...a, lastActive: new Date().toISOString() } : a));
 
       writeLog(candidate.name.toUpperCase(), `Insight broadcast complete: "${parsed.finding.substring(0, 45)}..."`, 'success');
@@ -551,7 +600,6 @@ Respond ONLY in valid JSON: {"finding": "", "message": "", "next_intention": ""}
       return;
     }
 
-    // Capture distinct color configuration
     const colorTheme = AVATAR_COLORS[agents.length % AVATAR_COLORS.length];
 
     const newAgent: Agent = {
@@ -561,7 +609,7 @@ Respond ONLY in valid JSON: {"finding": "", "message": "", "next_intention": ""}
       provider: selectedProvider,
       model: selectedModel,
       color: colorTheme,
-      status: 'paused', // initial status is paused, user runs manually
+      status: 'paused',
       createdAt: new Date().toISOString(),
     };
 
@@ -569,12 +617,10 @@ Respond ONLY in valid JSON: {"finding": "", "message": "", "next_intention": ""}
     writeLog('SYS', `Node [${newAgent.name}] deployed on orbital grid (${selectedProvider.toUpperCase()} / ${selectedModel}).`, 'success');
     addToast('success', `Agent ${newAgent.name} successfully deployed!`);
 
-    // Reset fields
     setFormName(generateRandomName());
     setFormGoal('');
   };
 
-  // Keyboard shortcut listener
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>) => {
     if (e.key === 'Enter') {
       if (e.ctrlKey || e.metaKey || e.currentTarget.tagName === 'INPUT') {
@@ -594,7 +640,6 @@ Respond ONLY in valid JSON: {"finding": "", "message": "", "next_intention": ""}
       return;
     }
 
-    // Set countdown left to 1 if no other agents were running to trigger instantly
     const someRunning = agents.some(a => a.status === 'running');
     if (!someRunning) {
       setCooldownLeft(1);
@@ -619,7 +664,6 @@ Respond ONLY in valid JSON: {"finding": "", "message": "", "next_intention": ""}
     addToast('info', `Agent ${agent?.name} deleted.`);
   };
 
-  // Preset Applier
   const applyPreset = (preset: typeof PRESET_GOALS[0]) => {
     setFormName(generateRandomName());
     setFormGoal(preset.goal);
@@ -628,14 +672,12 @@ Respond ONLY in valid JSON: {"finding": "", "message": "", "next_intention": ""}
     addToast('info', `Applied goals formula for Socrates-Brain!`);
   };
 
-  // Suggest Random Goal Helper
   const applyRandomGoalForm = () => {
     const randomGoal = SAMPLE_GOALS[Math.floor(Math.random() * SAMPLE_GOALS.length)];
     setFormGoal(randomGoal);
     addToast('info', 'Generated exploratory mission objective.');
   };
 
-  // Export Feed File
   const exportFeed = () => {
     if (feed.length === 0) {
       addToast('warning', 'Research feed is empty. Nothing to export yet!');
@@ -689,15 +731,12 @@ Report compiled with ORBIT.`;
     setShowClearConfirm(false);
   };
 
-  // Latest active post indicator helper
   const latestPost = feed[feed.length - 1];
 
   return (
     <div className="h-screen overflow-hidden flex flex-col bg-[#F8FAFF] font-sans antialiased text-[#0F172A] relative select-none">
       
-      {/* ==========================================
-          TOAST LAYER CONTAINER
-         ========================================== */}
+      {/* TOAST LAYER */}
       <div className="fixed top-4 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-xs w-full">
         <AnimatePresence>
           {toasts.map(t => {
@@ -739,12 +778,9 @@ Report compiled with ORBIT.`;
         </AnimatePresence>
       </div>
 
-      {/* ==========================================
-          HEADER SECTION (h-16 flex row)
-         ========================================== */}
+      {/* HEADER */}
       <header className="h-16 px-6 shrink-0 flex items-center justify-between border-b border-[#E8EEFF] bg-white z-10 select-none">
         
-        {/* Left Side: Brand Logo */}
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#4F46E5] to-[#7C3AED] flex items-center justify-center text-white shadow-lg shrink-0">
             <Layers className="w-5 h-5" />
@@ -759,10 +795,8 @@ Report compiled with ORBIT.`;
           </div>
         </div>
 
-        {/* Right Side: Key Configuration Panel Container */}
         <div className="flex items-center gap-3">
           
-          {/* Provider Toggle Pill Button Set */}
           <div className="flex items-center bg-[#F1F5F9] rounded-lg p-1">
             <button
               id="select-openai-provider"
@@ -788,7 +822,7 @@ Report compiled with ORBIT.`;
             </button>
           </div>
 
-          {/* Secure key inputs */}
+          {/* FIX 2: Key inputs now sanitize on every change */}
           <div className="relative w-64">
             {selectedProvider === 'openai' ? (
               <div id="openai-key-group" className="relative w-full">
@@ -796,7 +830,7 @@ Report compiled with ORBIT.`;
                   type={showOpenaiKey ? 'text' : 'password'}
                   placeholder="Paste OpenAI API Key..."
                   value={openaiKey}
-                  onChange={(e) => setOpenaiKey(e.target.value)}
+                  onChange={(e) => setOpenaiKey(sanitizeApiKey(e.target.value))}
                   className="w-full bg-[#F1F5F9] border-none rounded-lg pl-3 pr-9 py-1.5 text-xs font-mono focus:ring-2 focus:ring-[#4F46E5] placeholder:text-[#94A3B8] text-slate-800 transition-all focus:outline-none select-text"
                 />
                 <button
@@ -813,7 +847,7 @@ Report compiled with ORBIT.`;
                   type={showGeminiKey ? 'text' : 'password'}
                   placeholder="Paste Gemini API Key..."
                   value={geminiKey}
-                  onChange={(e) => setGeminiKey(e.target.value)}
+                  onChange={(e) => setGeminiKey(sanitizeApiKey(e.target.value))}
                   className="w-full bg-[#F1F5F9] border-none rounded-lg pl-3 pr-9 py-1.5 text-xs font-mono focus:ring-2 focus:ring-[#4F46E5] placeholder:text-[#94A3B8] text-slate-800 transition-all focus:outline-none select-text"
                 />
                 <button
@@ -831,17 +865,12 @@ Report compiled with ORBIT.`;
 
       </header>
 
-      {/* ==========================================
-          THREE COLUMN CONTENT WORKSPACE (Full height flex-grow, non-scroll body)
-         ========================================== */}
+      {/* THREE COLUMN WORKSPACE */}
       <main className="flex-1 flex overflow-hidden min-h-0 bg-[#F8FAFF]">
         
-        {/* =========================================================
-            LEFT COLUMN: CONTROLLER PANEL, DISPATCH & AGENTS LIST (md:col-span-3 - 280px equivalent)
-           ========================================================= */}
+        {/* LEFT COLUMN */}
         <aside className="w-[280px] bg-white border-r border-[#E8EEFF] flex flex-col shrink-0 min-h-0 overflow-hidden">
           
-          {/* Section 1: Deploy Form Module (fixed sizing) */}
           <div className="p-4 border-b border-[#E8EEFF] shrink-0 bg-white select-none">
             
             <div className="flex items-center justify-between mb-3">
@@ -860,7 +889,6 @@ Report compiled with ORBIT.`;
               </button>
             </div>
 
-            {/* Quick Presets Section */}
             <div className="mb-3">
               <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider block mb-1">Preset Formulas</span>
               <div className="flex flex-wrap gap-1">
@@ -878,10 +906,8 @@ Report compiled with ORBIT.`;
               </div>
             </div>
 
-            {/* Deploy Form Elements */}
             <form onSubmit={deployAgent} className="space-y-3">
               
-              {/* Node Name */}
               <div className="flex flex-col gap-1">
                 <label className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">Call Identifier</label>
                 <div className="relative">
@@ -905,7 +931,6 @@ Report compiled with ORBIT.`;
                 </div>
               </div>
 
-              {/* Goal parameters description Textarea */}
               <div className="flex flex-col gap-1">
                 <label className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">Scientific Goal / Objective</label>
                 <textarea
@@ -919,7 +944,6 @@ Report compiled with ORBIT.`;
                 />
               </div>
 
-              {/* Model Select Instance */}
               <div className="flex flex-col gap-1">
                 <label className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">Sandbox Model</label>
                 {selectedProvider === 'openai' ? (
@@ -945,12 +969,10 @@ Report compiled with ORBIT.`;
                 )}
               </div>
 
-              {/* Assist hint */}
               <div className="text-[8px] text-slate-400 text-right leading-none select-none">
                 Press <span className="font-mono bg-slate-50 px-1 border border-slate-100 rounded">⌘+Enter</span>
               </div>
 
-              {/* Deploy Trigger Button */}
               <button
                 type="submit"
                 id="submit-deploy-form"
@@ -964,7 +986,6 @@ Report compiled with ORBIT.`;
 
           </div>
 
-          {/* Section 2: Active Nodes List (scrollable) */}
           <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-white">
             
             <header className="px-4 pt-3 pb-2 border-b border-slate-50 shrink-0 bg-white flex items-center justify-between select-none">
@@ -976,11 +997,9 @@ Report compiled with ORBIT.`;
               </span>
             </header>
 
-            {/* Scrollable Container */}
             <div className="flex-1 overflow-y-auto p-4 space-y-2 custom-scrollbar">
               
               {agents.length === 0 ? (
-                /* Empty state */
                 <div className="flex flex-col items-center justify-center py-6 px-4 text-center rounded-xl border border-dashed border-[#E8EEFF] bg-[#F8FAFF]/50 select-none">
                   <div className="relative w-12 h-12 mb-3 flex items-center justify-center">
                     <div className="absolute inset-0 rounded-full border border-dashed border-indigo-200 animate-[spin_6s_linear_infinite]" />
@@ -1009,11 +1028,9 @@ Report compiled with ORBIT.`;
                             : 'border-[#E8EEFF] bg-white'
                         }`}
                       >
-                        {/* Avatar card header metadata row */}
                         <div className="flex items-start justify-between gap-2 mb-2 select-none">
                           
                           <div className="flex items-center gap-2">
-                            {/* Color Block Initial Block */}
                             <div className={`w-7 h-7 rounded-lg ${agent.color.bg} text-white font-bold text-xs flex items-center justify-center ring-2 ring-white shadow-sm shrink-0`}>
                               {agent.name.charAt(0).toUpperCase()}
                             </div>
@@ -1028,7 +1045,6 @@ Report compiled with ORBIT.`;
                             </div>
                           </div>
 
-                          {/* Pulsing state visual badge */}
                           <div className="flex items-center gap-1 bg-white px-1.5 py-0.5 rounded-full border border-[#E8EEFF] shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
                             <span className={`w-1 h-1 rounded-full block ${isRunning ? 'bg-[#10B981] animate-pulse-active' : 'bg-slate-450 bg-slate-400'}`} />
                             <span className="text-[8px] font-bold text-slate-500 uppercase tracking-wide">
@@ -1038,14 +1054,12 @@ Report compiled with ORBIT.`;
 
                         </div>
 
-                        {/* Summary details italic text */}
                         <div className="bg-white/80 p-2 rounded-md border border-[#F0F4FF] select-text">
                           <p className="text-[10px] text-slate-500 leading-normal line-clamp-2 italic" title={agent.goal}>
                             "{agent.goal}"
                           </p>
                         </div>
 
-                        {/* Interactive panel buttons and last history turn indicators */}
                         <div className="flex items-center justify-between gap-1 mt-2 pt-1.5 border-t border-[#E8EEFF]/40 select-none">
                           
                           <div className="flex items-center gap-1 text-[#94A3B8]">
@@ -1057,7 +1071,6 @@ Report compiled with ORBIT.`;
                             </span>
                           </div>
 
-                          {/* Trigger actions */}
                           <div className="flex items-center gap-1.5">
                             {isRunning ? (
                               <button
@@ -1102,12 +1115,9 @@ Report compiled with ORBIT.`;
 
         </aside>
 
-        {/* =========================================================
-            CENTER PANEL: COALITION STREAM RESEARCH FEED
-           ========================================================= */}
+        {/* CENTER PANEL */}
         <section className="flex-1 flex flex-col min-h-0 bg-white border-r border-[#E8EEFF] overflow-hidden font-sans">
           
-          {/* Header toolbar Actions bar (fixed shrink-0) */}
           <header className="px-5 py-3 border-b border-[#E8EEFF] bg-white shrink-0 flex items-center justify-between gap-3 select-none">
             
             <div className="flex items-center gap-2">
@@ -1120,10 +1130,8 @@ Report compiled with ORBIT.`;
               </h2>
             </div>
 
-            {/* Feed Controls layout buttons */}
             <div className="flex items-center gap-1.5 font-sans">
               
-              {/* Clear Stream Button */}
               {showClearConfirm ? (
                 <div className="flex items-center gap-1.5 bg-white p-1 rounded-lg border border-red-100 animate-slide-up">
                   <span className="text-[9px] font-mono font-bold text-red-600 px-1">Reset?</span>
@@ -1152,7 +1160,6 @@ Report compiled with ORBIT.`;
                 </button>
               )}
 
-              {/* Export Stream Log file */}
               <button
                 onClick={exportFeed}
                 disabled={feed.length === 0}
@@ -1166,7 +1173,6 @@ Report compiled with ORBIT.`;
 
           </header>
 
-          {/* Loop cooldown active indicator metrics (fixed shrink-0) */}
           {agents.some(a => a.status === 'running') && (
             <div className="bg-[#EEF2FF]/60 border-b border-[#E8EEFF]/80 px-4 py-2 flex items-center justify-between text-xs font-medium text-[#4F46E5] select-none animate-slide-up shrink-0">
               <div className="flex items-center gap-2">
@@ -1188,7 +1194,6 @@ Report compiled with ORBIT.`;
             </div>
           )}
 
-          {/* Posts Scroll Container (flex-grow overflow) */}
           <div className="flex-grow overflow-y-auto p-4 space-y-3 custom-scrollbar bg-[#F8FAFF]/50 pr-2">
             
             {feed.length === 0 ? (
@@ -1213,11 +1218,9 @@ Report compiled with ORBIT.`;
                           transition={{ duration: 0.2, ease: 'easeOut' }}
                           className="bg-white border border-[#E8EEFF] rounded-xl p-3 flex flex-col gap-2.5 shadow-[0_2px_12px_rgba(79,70,229,0.01)] select-text font-sans"
                         >
-                          {/* Banner Info Header */}
                           <div className="flex items-center justify-between gap-2 border-b border-slate-50 pb-1.5 select-none font-sans">
                             
                             <div className="flex items-center gap-1.5">
-                              {/* Sphere color circle */}
                               <div className={`w-6 h-6 rounded-md ${post.agentColor?.bg || 'bg-slate-600'} text-white font-bold text-[10px] flex items-center justify-center shadow-inner shrink-0`}>
                                 {post.agentName.charAt(0).toUpperCase()}
                               </div>
@@ -1231,7 +1234,6 @@ Report compiled with ORBIT.`;
                               </div>
                             </div>
 
-                            {/* Relative time indicator badge */}
                             <div className="flex items-center gap-1 text-[#94A3B8]">
                               <Clock className="w-3 h-3 text-slate-300" />
                               <span className="text-[9px] font-mono font-medium">{post.timestamp}</span>
@@ -1239,7 +1241,6 @@ Report compiled with ORBIT.`;
 
                           </div>
 
-                          {/* Scientific finding bullet section */}
                           <div className="flex flex-col gap-0.5 pl-2.5 border-l-2 border-[#4F46E5] bg-indigo-50/20 py-1.5 rounded-r-md">
                             <span className="text-[8.5px] font-bold text-[#4F46E5] uppercase tracking-widest block font-mono">
                               findings &amp; science vector
@@ -1249,7 +1250,6 @@ Report compiled with ORBIT.`;
                             </p>
                           </div>
 
-                          {/* Inter-Agent message section */}
                           <div className="flex flex-col gap-0.5 pl-2.5 border-l-2 border-[#06B6D4] bg-[#22D3EE]/5 py-1.5 rounded-r-md">
                             <span className="text-[8.5px] font-bold text-cyan-600 uppercase tracking-widest block font-mono">
                               orbit coalition dispatch
@@ -1259,7 +1259,6 @@ Report compiled with ORBIT.`;
                             </p>
                           </div>
 
-                          {/* JSON parse warning notice, if fallback code ran */}
                           {post.rawResponse && (
                             <div className="bg-amber-50 border border-amber-100 p-2 rounded-lg flex items-start gap-1.5 select-none">
                               <AlertCircle className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
@@ -1272,7 +1271,6 @@ Report compiled with ORBIT.`;
                             </div>
                           )}
 
-                          {/* Next tactical intent bullet */}
                           <div className="flex items-center gap-1.5 pt-1.5 border-t border-slate-50 select-none">
                             <span className="text-[8px] bg-slate-105 bg-slate-100 text-slate-500 font-bold px-1 py-0.5 rounded uppercase tracking-wider font-mono">
                               Plan
@@ -1287,7 +1285,6 @@ Report compiled with ORBIT.`;
                     })}
                   </AnimatePresence>
                   
-                  {/* Dynamic loader shimmer inside chronological stream if executing */}
                   {isExecuting && (
                     <div className="bg-white border border-[#E8EEFF] rounded-[16px] p-4 flex flex-col gap-3 animate-pulse opacity-85">
                       <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-50">
@@ -1313,15 +1310,11 @@ Report compiled with ORBIT.`;
 
         </section>
 
-        {/* =========================================================
-            RIGHT PANEL: TERMINAL & RECENT REPORT SNAPSHOT
-           ========================================================= */}
+        {/* RIGHT PANEL */}
         <aside className="w-[325px] bg-[#0F172A] border-l border-[#1E293B] flex flex-col shrink-0 min-h-0 overflow-hidden font-sans">
           
-          {/* Real-time Activity Terminal Screen Card (Top Split: h-[50%]) */}
           <div className="flex-[55] border-b border-[#1E293B] flex flex-col min-h-0 overflow-hidden bg-[#0F172A]">
             
-            {/* Terminal Tab Bar */}
             <header className="bg-[#020617] border-b border-[#1E293B] px-4 py-2 flex items-center justify-between select-none">
               
               <div className="flex items-center gap-1.5 font-mono select-none">
@@ -1331,7 +1324,6 @@ Report compiled with ORBIT.`;
                 </span>
               </div>
 
-              {/* Loop interval configurations selectors inside header tab */}
               <div className="flex items-center gap-0.5 bg-[#0F172A]/80 border border-[#1E293B] p-0.5 rounded-lg select-none">
                 <button
                   id="cycle-delay-3"
@@ -1367,7 +1359,6 @@ Report compiled with ORBIT.`;
 
             </header>
 
-            {/* Logs List Screen */}
             <div className="p-3.5 flex-grow overflow-y-auto custom-scrollbar font-mono text-[10px] space-y-1.5 bg-[#0F172A] pr-2 select-text selection:bg-[#10B981]/30">
               
               {logs.length === 0 ? (
@@ -1399,7 +1390,6 @@ Report compiled with ORBIT.`;
                     );
                   })}
 
-                  {/* Blinking block typing cursor inside live log bottom */}
                   {isExecuting && (
                     <div className="text-[#10B981]/95 leading-normal flex items-center select-none animated-cursor">
                       <span className="text-[#475569]/85 pr-1 font-light tracking-tighter select-none">
@@ -1421,7 +1411,6 @@ Report compiled with ORBIT.`;
 
           </div>
 
-          {/* Research Outcome Panel (Latest Report Snapshot) (Bottom Split: h-[45%]) */}
           <div className="flex-[45] flex flex-col min-h-0 overflow-hidden bg-[#0A0F1D]">
             
             <header className="bg-[#020617] border-b border-[#1E293B] px-4 py-2 flex items-center justify-between shrink-0 select-none font-mono">
@@ -1438,7 +1427,6 @@ Report compiled with ORBIT.`;
               {latestPost ? (
                 <div className="space-y-3.5 animate-slide-up">
                   
-                  {/* Meta details header line */}
                   <div className="flex items-center justify-between gap-2 border-b border-[#1E293B] pb-1.5 select-none text-[10px]">
                     <div className="flex items-center gap-1.5">
                       <span className={`w-2 h-2 rounded-full block ${latestPost.agentColor?.bg || 'bg-[#4F46E5]'}`} />
@@ -1449,7 +1437,6 @@ Report compiled with ORBIT.`;
                     </span>
                   </div>
 
-                  {/* Scope: Findings Highlight */}
                   <div className="bg-[#111827]/80 border border-[#1E293B] p-3 rounded-lg flex flex-col gap-1 select-text">
                     <span className="text-[8px] font-bold text-[#818CF8] uppercase tracking-wider block font-mono select-none">
                       findings summary
@@ -1459,7 +1446,6 @@ Report compiled with ORBIT.`;
                     </p>
                   </div>
 
-                  {/* Scope: direct messages panel */}
                   <div className="bg-[#111827]/50 border border-[#1E293B] p-3 rounded-lg flex flex-col gap-1 select-text">
                     <span className="text-[8px] font-bold text-[#06B6D4] uppercase tracking-wider block font-mono select-none">
                       outgoing broadcast
@@ -1469,7 +1455,6 @@ Report compiled with ORBIT.`;
                     </p>
                   </div>
 
-                  {/* Footer intentions details */}
                   <div className="flex items-center gap-1.5 mt-1 select-none text-[10px]">
                     <span className="text-[8px] font-bold text-slate-500 tracking-wider uppercase font-mono block shrink-0">
                       Next Step:
@@ -1497,9 +1482,7 @@ Report compiled with ORBIT.`;
 
       </main>
 
-      {/* ==========================================
-          FOOTER COMPACT STATUS BAR (fixed h-8)
-         ========================================== */}
+      {/* FOOTER */}
       <footer className="h-8 bg-white border-t border-[#E8EEFF] px-5 flex items-center justify-between select-none shrink-0 font-mono text-[9px] text-slate-400">
         <div>
           Collective Core: <span className="font-sans font-bold text-[#4F46E5]">ORBIT</span> Active Frame
